@@ -22,11 +22,11 @@ export class GitWrapper {
         return await this.git.status();
     }
 
-    async getDiff() : Promise<String> {
+    async getDiff() : Promise<string> {
         return await this.git.diff();
     }
 
-    async getStagedDiff(): Promise<String> {
+    async getStagedDiff(): Promise<string> {
         return await this.git.diff(['--cached']);
     }
 
@@ -44,6 +44,6 @@ export class GitWrapper {
     }
 
     async rollbackLastCommit(): Promise<void> {
-        await this.git.reset(['--soft' , 'HEAD-1']);
+        await this.git.reset(['--soft' , 'HEAD~1']);
     }
 }

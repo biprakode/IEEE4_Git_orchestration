@@ -16,11 +16,11 @@ export interface DiffChunk {
 }
 
 export class DiffParser {
-    static parse(diffOuput : string) : FileDiff[] {
+    static parse(diffOutput : string) : FileDiff[] {
         const fileDiffs: FileDiff[] = [];
 
-        const fileRegex = "/diff --git a\/(.*?) b\/(.*?)\n/g";
-        const matches = diffOuput.split(fileRegex);
+        const fileRegex = /diff --git a\/(.*?) b\/(.*?)\n/g;
+        const matches = diffOutput.split(fileRegex);
 
         for(let i = 1; i < matches.length; i+=3) {
             const filename = matches[i+1];

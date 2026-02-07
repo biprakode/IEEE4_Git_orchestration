@@ -1,5 +1,4 @@
 import {StatusResult} from "simple-git";
-import {stat} from "node:fs";
 
 export interface ParsedStatus {
     modified : string[];

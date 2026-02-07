@@ -558,405 +558,127 @@ describe('File Watching and Threshold Detection', () => {
 
 ### **Day 5-6: Safe Commit Operations & Locking**
 
-#### Task 5.1: Create LockManager
+#### Task 5.1: Create LockManager (`src/git/LockManager.ts`)
 
+Uses the `lockfile` npm package. Manages a file-based lock at `.gitdocs/commit.lock` to prevent concurrent auto-commits.
+
+**Constructor:** `constructor(repoPath: string)`
+- Computes lock path as `<repoPath>/.gitdocs/commit.lock`
+- Creates the `.gitdocs/` directory if it doesn't exist (sync `fs.mkdirSync` with `recursive: true`)
+- Tracks internal `isLocked` boolean state
+
+**Methods:**
+
+`async acquire(timeoutMs: number = 5000): Promise<boolean>`
+- Wraps `Lockfile.lock()` in a Promise. Passes `{ wait: timeoutMs }` so it retries until timeout.
+- On success: sets `isLocked = true`, resolves `true`
+- On failure: rejects with descriptive error
+
+`async release(): Promise<void>`
+- No-ops if `isLocked` is false
+- Wraps `Lockfile.unlock()` in a Promise, sets `isLocked = false` on success
+
+`async isLockHeld(): Promise<boolean>`
+- Wraps `Lockfile.check()` in a Promise, returns the boolean result (defaults to `false` on error)
+
+---
+
+#### Task 5.2: Create SafeCommitter (`src/git/SafeCommitter.ts`)
+
+Wraps GitWrapper with lock-acquire/release, backup, and rollback around every commit.
+
+**Interface `CommitResult`:**
 ```typescript
-// src/git/LockManager.ts
-import Lockfile from 'lockfile';
-import * as path from 'path';
-import * as fs from 'fs';
-
-export class LockManager {
-  private lockPath: string;
-  private isLocked: boolean = false;
-
-  constructor(repoPath: string) {
-    this.lockPath = path.join(repoPath, '.gitdocs', 'commit.lock');
-    
-    // Ensure .gitdocs directory exists
-    const dir = path.dirname(this.lockPath);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
-    }
-  }
-
-  /**
-   * Acquire lock before committing
-   */
-  async acquire(timeoutMs: number = 5000): Promise<boolean> {
-    return new Promise((resolve, reject) => {
-      Lockfile.lock(this.lockPath, { wait: timeoutMs }, (err) => {
-        if (err) {
-          reject(new Error('Failed to acquire lock: ' + err.message));
-        } else {
-          this.isLocked = true;
-          resolve(true);
-        }
-      });
-    });
-  }
-
-  /**
-   * Release lock after committing
-   */
-  async release(): Promise<void> {
-    return new Promise((resolve, reject) => {
-      if (!this.isLocked) {
-        resolve();
-        return;
-      }
-
-      Lockfile.unlock(this.lockPath, (err) => {
-        if (err) {
-          reject(new Error('Failed to release lock: ' + err.message));
-        } else {
-          this.isLocked = false;
-          resolve();
-        }
-      });
-    });
-  }
-
-  /**
-   * Check if lock is currently held
-   */
-  async isLockHeld(): Promise<boolean> {
-    return new Promise((resolve) => {
-      Lockfile.check(this.lockPath, (err, isLocked) => {
-        resolve(isLocked || false);
-      });
-    });
-  }
-}
+{ success: boolean; commitHash?: string; filesCommitted: string[]; error?: string }
 ```
 
-**Task 5.2: Create SafeCommitter**
+**Constructor:** `constructor(gitWrapper: GitWrapper, repoPath: string)`
+- Stores references to GitWrapper, creates LockManager, sets backup path to `.gitdocs/backups/`
 
-```typescript
-// src/git/SafeCommitter.ts
-import { GitWrapper } from './GitWrapper';
-import { LockManager } from './LockManager';
-import { StatusParser, ParsedStatus } from './StatusParser';
-import * as fs from 'fs/promises';
-import * as path from 'path';
+**Methods:**
 
-export interface CommitResult {
-  success: boolean;
-  commitHash?: string;
-  filesCommitted: string[];
-  error?: string;
-}
+`async commit(message: string, files?: string[]): Promise<CommitResult>`
+- Workflow: acquire lock -> createBackup -> getStatus -> determine files (use `files` param or all changed) -> stageFiles -> commit -> getLastCommit hash -> return success result
+- On error: calls `rollback()`, returns failure result
+- Finally: always releases lock
+- Returns early with error if no files to commit
 
-export class SafeCommitter {
-  private gitWrapper: GitWrapper;
-  private lockManager: LockManager;
-  private backupPath: string;
+`private async createBackup(): Promise<void>`
+- Creates timestamped directory under `.gitdocs/backups/backup-<Date.now()>/`
+- Writes a `metadata.json` with timestamp and ISO date string
 
-  constructor(gitWrapper: GitWrapper, repoPath: string) {
-    this.gitWrapper = gitWrapper;
-    this.lockManager = new LockManager(repoPath);
-    this.backupPath = path.join(repoPath, '.gitdocs', 'backups');
-  }
+`private async rollback(): Promise<void>`
+- Calls `gitWrapper.rollbackLastCommit()` (soft reset HEAD~1)
 
-  /**
-   * Safely commit changes with locking and backup
-   */
-  async commit(message: string, files?: string[]): Promise<CommitResult> {
-    try {
-      // Step 1: Acquire lock
-      await this.lockManager.acquire();
-      
-      // Step 2: Backup current state
-      await this.createBackup();
-      
-      // Step 3: Get files to commit
-      const status = await this.gitWrapper.getStatus();
-      const parsed = StatusParser.parse(status);
-      const filesToCommit = files || this.getAllChangedFiles(parsed);
-      
-      if (filesToCommit.length === 0) {
-        return {
-          success: false,
-          filesCommitted: [],
-          error: 'No files to commit'
-        };
-      }
-      
-      // Step 4: Stage files
-      await this.gitWrapper.stageFiles(filesToCommit);
-      
-      // Step 5: Create commit
-      await this.gitWrapper.commit(message);
-      
-      // Step 6: Get commit hash
-      const commitHash = await this.gitWrapper.getLastCommitHash();
-      
-      return {
-        success: true,
-        commitHash,
-        filesCommitted: filesToCommit
-      };
-      
-    } catch (error) {
-      // Rollback on error
-      await this.rollback();
-      
-      return {
-        success: false,
-        filesCommitted: [],
-        error: (error as Error).message
-      };
-      
-    } finally {
-      // Always release lock
-      await this.lockManager.release();
-    }
-  }
-
-  /**
-   * Create backup of current working directory
-   */
-  private async createBackup(): Promise<void> {
-    const timestamp = Date.now();
-    const backupDir = path.join(this.backupPath, `backup-${timestamp}`);
-    
-    // Implementation: Copy current working directory
-    // This is a simplified version - in production, use proper backup strategy
-    await fs.mkdir(backupDir, { recursive: true });
-    
-    // Store backup metadata
-    const metadata = {
-      timestamp,
-      createdAt: new Date().toISOString()
-    };
-    
-    await fs.writeFile(
-      path.join(backupDir, 'metadata.json'),
-      JSON.stringify(metadata, null, 2)
-    );
-  }
-
-  /**
-   * Rollback to previous state
-   */
-  private async rollback(): Promise<void> {
-    await this.gitWrapper.rollbackLastCommit();
-    console.log('Rolled back last commit due to error');
-  }
-
-  private getAllChangedFiles(status: ParsedStatus): string[] {
-    return [
-      ...status.modified,
-      ...status.created,
-      ...status.deleted,
-      ...status.renamed.map(r => r.to)
-    ];
-  }
-}
-```
+`private getAllChangedFiles(status: ParsedStatus): string[]`
+- Concatenates modified, created, deleted, and renamed.to arrays from ParsedStatus
 
 **Deliverable Day 6:**
-- ✅ Lock mechanism preventing concurrent commits
-- ✅ Backup system before each commit
-- ✅ Rollback capability on errors
-- ✅ Safe commit wrapper that handles failures gracefully
+- Lock mechanism preventing concurrent commits
+- Backup metadata before each commit
+- Rollback capability on errors
+- Safe commit wrapper that handles failures gracefully
 
 ---
 
 ### **Day 7-8: Integration with Other Modules**
 
-#### Task 7.1: Create GitService (Main orchestrator)
+#### Task 7.1: Create GitService (`src/git/GitService.ts`)
 
+Main orchestrator. Extends EventEmitter. Wires together FileWatcher, ThresholdDetector, and SafeCommitter.
+
+**Interface `GitServiceConfig`:**
 ```typescript
-// src/git/GitService.ts
-import { EventEmitter } from 'events';
-import { GitWrapper } from './GitWrapper';
-import { FileWatcher } from '../watcher/FileWatcher';
-import { ThresholdDetector } from '../watcher/ThresholdDetector';
-import { SafeCommitter } from './SafeCommitter';
-import { DiffParser, FileDiff } from './DiffParser';
-
-export interface GitServiceConfig {
-  repoPath: string;
-  thresholdLines: number;
-  watchDebounceMs: number;
-  ignorePatterns: string[];
-}
-
-export class GitService extends EventEmitter {
-  private gitWrapper: GitWrapper;
-  private fileWatcher: FileWatcher;
-  private thresholdDetector: ThresholdDetector;
-  private safeCommitter: SafeCommitter;
-  private config: GitServiceConfig;
-
-  constructor(config: GitServiceConfig) {
-    super();
-    this.config = config;
-    
-    this.gitWrapper = new GitWrapper(config.repoPath);
-    
-    this.fileWatcher = new FileWatcher({
-      repoPath: config.repoPath,
-      ignorePatterns: config.ignorePatterns,
-      debounceMs: config.watchDebounceMs
-    });
-    
-    this.thresholdDetector = new ThresholdDetector(this.gitWrapper, {
-      triggerLines: config.thresholdLines,
-      checkIntervalMs: 2000
-    });
-    
-    this.safeCommitter = new SafeCommitter(this.gitWrapper, config.repoPath);
-    
-    this.setupEventHandlers();
-  }
-
-  /**
-   * Initialize and start monitoring
-   */
-  async start(): Promise<void> {
-    await this.gitWrapper.init();
-    this.fileWatcher.start();
-    this.thresholdDetector.start();
-    
-    console.log(`GitService started for ${this.config.repoPath}`);
-  }
-
-  /**
-   * Stop monitoring
-   */
-  async stop(): Promise<void> {
-    await this.fileWatcher.stop();
-    this.thresholdDetector.stop();
-    
-    console.log('GitService stopped');
-  }
-
-  /**
-   * Setup event handlers for internal communication
-   */
-  private setupEventHandlers(): void {
-    // When files change, trigger threshold check
-    this.fileWatcher.on('change', async () => {
-      await this.thresholdDetector.triggerCheck();
-    });
-
-    // When threshold reached, emit event for documentation pipeline
-    this.thresholdDetector.on('threshold:reached', async (data) => {
-      console.log(`Threshold reached: ${data.linesChanged} lines changed`);
-      
-      // Get current diff
-      const diff = await this.gitWrapper.getDiff();
-      const parsedDiff = DiffParser.parse(diff);
-      
-      // Emit event for LLM module to handle
-      this.emit('documentation:needed', {
-        diffs: parsedDiff,
-        totalLines: data.linesChanged
-      });
-    });
-
-    // Progress updates
-    this.thresholdDetector.on('status:update', (status) => {
-      this.emit('progress:update', status);
-    });
-
-    // Errors
-    this.thresholdDetector.on('error', (error) => {
-      this.emit('error', error);
-    });
-  }
-
-  /**
-   * Manually trigger commit (called by Person D after docs are generated)
-   */
-  async executeCommit(message: string, files?: string[]): Promise<void> {
-    const result = await this.safeCommitter.commit(message, files);
-    
-    if (result.success) {
-      this.emit('commit:success', result);
-    } else {
-      this.emit('commit:error', result.error);
-    }
-  }
-
-  /**
-   * Get current status
-   */
-  async getStatus(): Promise<any> {
-    const status = await this.gitWrapper.getStatus();
-    const diff = await this.gitWrapper.getDiff();
-    const parsedDiff = DiffParser.parse(diff);
-    
-    return {
-      status,
-      totalLinesChanged: DiffParser.getTotalLinesChanged(parsedDiff),
-      currentThreshold: this.config.thresholdLines,
-      files: parsedDiff
-    };
-  }
-}
+{ repoPath: string; thresholdLines: number; watchDebounceMs: number; ignorePatterns: string[] }
 ```
 
-**Task 7.2: Create Integration Points**
+**Constructor:** `constructor(config: GitServiceConfig)`
+- Instantiates GitWrapper, FileWatcher (with config's ignorePatterns and debounceMs), ThresholdDetector (with config's thresholdLines, hardcoded 2000ms check interval), SafeCommitter
+- Calls `setupEventHandlers()`
 
-```typescript
-// src/integration/EventBridge.ts
-/**
- * Central event bridge for cross-module communication
- */
-import { EventEmitter } from 'events';
+**Methods:**
 
-export class EventBridge extends EventEmitter {
-  private static instance: EventBridge;
+`async start(): Promise<void>`
+- Calls `gitWrapper.init()`, then `fileWatcher.start()`, then `thresholdDetector.start()`
 
-  private constructor() {
-    super();
-  }
+`async stop(): Promise<void>`
+- Calls `fileWatcher.stop()` and `thresholdDetector.stop()`
 
-  static getInstance(): EventBridge {
-    if (!EventBridge.instance) {
-      EventBridge.instance = new EventBridge();
-    }
-    return EventBridge.instance;
-  }
+`private setupEventHandlers(): void`
+- `fileWatcher 'change'` -> triggers `thresholdDetector.triggerCheck()`
+- `thresholdDetector 'thresholdReached'` -> gets fresh diff, parses it, emits `'documentation:needed'` with `{ diffs: FileDiff[], totalLines: number }`
+- `thresholdDetector 'status-update'` -> re-emits as `'progress:update'`
+- `thresholdDetector 'error'` -> re-emits as `'error'`
 
-  /**
-   * Person A emits when documentation is needed
-   */
-  emitDocumentationNeeded(data: any): void {
-    this.emit('git:documentation-needed', data);
-  }
+`async executeCommit(message: string, files?: string[]): Promise<void>`
+- Called by Person D's orchestrator after docs are generated
+- Delegates to `safeCommitter.commit()`, emits `'commit:success'` or `'commit:error'`
 
-  /**
-   * Person B listens for documentation needs
-   */
-  onDocumentationNeeded(handler: (data: any) => void): void {
-    this.on('git:documentation-needed', handler);
-  }
+`async getStatus(): Promise<{ status, totalLinesChanged, currentThreshold, files }>`
+- Returns git status, parsed diffs, total lines changed, and current threshold config
 
-  /**
-   * Person C emits when documentation is ready
-   */
-  emitDocumentationReady(data: any): void {
-    this.emit('docs:ready', data);
-  }
+---
 
-  /**
-   * Person A listens for ready docs to commit
-   */
-  onDocumentationReady(handler: (data: any) => void): void {
-    this.on('docs:ready', handler);
-  }
-}
-```
+#### Task 7.2: Create EventBridge (`src/integration/EventBridge.ts`)
+
+Singleton EventEmitter for cross-module communication between Persons A/B/C/D.
+
+`static getInstance(): EventBridge`
+- Standard singleton pattern with private constructor
+
+**Typed emit/on helpers:**
+
+`emitDocumentationNeeded(data) / onDocumentationNeeded(handler)` -> event `'git:documentation-needed'`
+- Person A emits when threshold triggers, Person B listens
+
+`emitDocumentationReady(data) / onDocumentationReady(handler)` -> event `'docs:ready'`
+- Person C emits when docs are generated, Person A listens to trigger commit
 
 **Deliverable Day 8:**
-- ✅ GitService orchestrating all git operations
-- ✅ Event-driven architecture for module communication
-- ✅ Integration points clearly defined
-- ✅ Ready to connect with Person B, C, D modules
+- GitService orchestrating all git operations
+- Event-driven architecture for module communication
+- Integration points clearly defined
+- Ready to connect with Person B, C, D modules
 
 ---
 
@@ -964,42 +686,31 @@ export class EventBridge extends EventEmitter {
 
 #### Task 9.1: Write Comprehensive Tests
 
-```typescript
-// src/__tests__/git/GitService.integration.test.ts
-describe('GitService Integration', () => {
-  it('should detect changes and trigger at threshold', async () => {
-    // Test full workflow
-  });
+File: `src/__tests__/git/GitService.integration.test.ts`
 
-  it('should handle concurrent commits safely', async () => {
-    // Test locking mechanism
-  });
+Tests to write:
+- **Full workflow**: create temp repo, write N lines to a file, verify `thresholdReached` event fires
+- **Concurrent commit safety**: attempt two simultaneous `safeCommitter.commit()` calls, verify only one succeeds and the other waits/fails gracefully
+- **Rollback on failure**: mock `gitWrapper.commit()` to throw, verify `rollbackLastCommit()` is called and CommitResult has `success: false`
 
-  it('should rollback on commit failure', async () => {
-    // Test error handling
-  });
-});
-```
+#### Task 9.2: Write Module Documentation
 
-#### Task 9.2: Write Documentation
-
-Create `docs/GIT_MODULE.md`:
-- How GitService works
-- Event flow diagram
-- Configuration options
-- API reference for other modules
+Create `docs/GIT_MODULE.md` covering:
+- GitService event flow diagram (fileChange -> threshold -> documentation:needed -> commit)
+- Configuration options reference (thresholdLines, watchDebounceMs, ignorePatterns)
+- API reference for other modules (which events to listen to, which methods to call)
 
 **Deliverable Day 9:**
-- ✅ Test coverage > 80%
-- ✅ Integration tests passing
-- ✅ Documentation complete
+- Test coverage > 80%
+- Integration tests passing
+- Documentation complete
 
 ---
 
 ### **Day 10: Demo Preparation & Buffer**
 
 - Create demo repository with sample code
-- Test with real-world scenarios
+- Test with real-world scenarios (write 50+ lines, verify auto-trigger)
 - Fix any bugs found during integration
 - Help other team members with git-related issues
 
@@ -1008,7 +719,7 @@ Create `docs/GIT_MODULE.md`:
 ## Integration Points with Other Developers
 
 ### With Person B (LLM Integration)
-**You emit:** `'documentation:needed'` event with diff data
+**You emit:** `'documentation:needed'` event with `{ diffs: FileDiff[], totalLines: number }`
 **You receive:** Nothing directly (Person B works independently)
 
 ### With Person C (Doc Generator)
@@ -1027,95 +738,15 @@ Create `docs/GIT_MODULE.md`:
 ```
 src/
 ├── git/
-│   ├── GitWrapper.ts          ✅ Git operations
-│   ├── StatusParser.ts        ✅ Parse status
-│   ├── DiffParser.ts          ✅ Parse diffs
-│   ├── LockManager.ts         ✅ Locking
-│   ├── SafeCommitter.ts       ✅ Safe commits
-│   ├── GitService.ts          ✅ Main orchestrator
-│   └── types.ts               ✅ TypeScript types
+│   ├── GitWrapper.ts          - Git operations
+│   ├── StatusParser.ts        - Parse status
+│   ├── DiffParser.ts          - Parse diffs
+│   ├── LockManager.ts         - Locking
+│   ├── SafeCommitter.ts       - Safe commits
+│   └── GitService.ts          - Main orchestrator
 ├── watcher/
-│   ├── FileWatcher.ts         ✅ File monitoring
-│   └── ThresholdDetector.ts   ✅ Line counting
+│   ├── FileWatcher.ts         - File monitoring
+│   └── ThresholdDetector.ts   - Line counting
 └── integration/
-    └── EventBridge.ts         ✅ Cross-module events
+    └── EventBridge.ts         - Cross-module events
 ```
-
----
-
-## Testing Strategy
-
-### Unit Tests
-- Test each class in isolation
-- Mock git operations
-- Test edge cases (empty repos, conflicts, etc.)
-
-### Integration Tests
-- Test full workflow: file change → threshold → event emission
-- Test locking with concurrent operations
-- Test rollback on failures
-
-### Manual Testing
-- Run on real repository
-- Write 50+ lines of code and verify trigger
-- Test with different file types
-
----
-
-## Common Issues & Solutions
-
-### Issue: File watcher not triggering
-**Solution:** Check ignore patterns, ensure files aren't in node_modules or .git
-
-### Issue: Lock not releasing
-**Solution:** Add try-finally blocks, implement lock timeout
-
-### Issue: Diff parsing fails on binary files
-**Solution:** Filter out binary files in StatusParser
-
-### Issue: Threshold triggers too often
-**Solution:** Increase debounce time, adjust threshold
-
----
-
-## Resources
-
-### Documentation
-1. simple-git: https://github.com/steveukx/git-js
-2. chokidar: https://github.com/paulmillr/chokidar
-3. Git Internals: https://git-scm.com/book/en/v2/Git-Internals-Plumbing-and-Porcelain
-
-### Video Tutorials
-1. "Git Internals" - YouTube playlist
-2. "Node.js File System" - Traversy Media
-
-### Code Examples
-1. https://github.com/microsoft/vscode (VSCode's git integration)
-2. https://github.com/desktop/desktop (GitHub Desktop git operations)
-
----
-
-## Success Criteria
-
-- ✅ File changes detected within 1 second
-- ✅ Threshold triggers accurately at X lines
-- ✅ Zero data loss (all changes preserved)
-- ✅ Lock prevents concurrent commits
-- ✅ Rollback works on any error
-- ✅ Events emitted for other modules
-
----
-
-## Questions? Blockers?
-
-**Daily standup questions:**
-1. Is file watching working reliably?
-2. Is threshold detection accurate?
-3. Are events being emitted properly?
-4. Any issues with git operations?
-
-**Integration checkpoint (Day 7):**
-- Meet with Person B to test event passing
-- Meet with Person D to integrate GitService into API
-
-Good luck! You're building the foundation that everything else relies on. 🚀
