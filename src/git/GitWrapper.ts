@@ -38,7 +38,7 @@ export class GitWrapper {
         await this.git.commit(message);
     }
 
-    async getLastCommit() : Promise<string> {
+    async getLastCommitHash() : Promise<string> {
         const log = await this.git.log({maxCount : 1})
         return log.latest?.hash || '';
     }
